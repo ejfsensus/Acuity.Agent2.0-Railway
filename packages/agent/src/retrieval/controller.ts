@@ -3,7 +3,8 @@ import { tool } from 'ai'
 import { z } from 'zod'
 import { requestSacredText, SacredTextError, type SacredTextInput } from '../tools/sacred-text'
 import { normalize, remoteTraditions, traditionMatches, terms, type ResearchPlan } from './plan'
-import { screenedWorkMatches, type LibraryBook, type LocalLibrary, type Passage, type ScreenedWork } from './catalogue'
+import { screenedWorkMatches, type LibraryBook, type LocalLibrary, type LocalSearchSummary, type Passage, type ScreenedWork } from './catalogue'
+import { workNameMatches } from './work-matching'
 
 type Row = Record<string, any>
 type Candidate = LibraryBook & { rank: number, reason: string }
@@ -18,6 +19,7 @@ export interface ResearchReport {
   limitations: string[]
   coverage: Array<{ subquestion: string, tradition: string, passages: number }>
   calls: number
+  searches?: LocalSearchSummary[]
 }
 export interface ResearchEvent { stage: string, message: string }
 export interface ResearchDependencies {
@@ -40,7 +42,7 @@ function remoteBook(row: Row): Candidate | undefined {
 function matches(book: LibraryBook, plan: ResearchPlan): boolean {
   return (!plan.traditions.length || plan.traditions.some(t => traditionMatches(book.tradition, t)
     || remoteTraditions(t, [book.tradition]).length))
-    && (!plan.works.length || plan.works.some(work => normalize(`${book.title} ${(book.aliases ?? []).join(' ')} ${book.path}`).includes(normalize(work))))
+    && (!plan.works.length || plan.works.some(work => workNameMatches(book, work)))
 }
 function editionMatches(book: LibraryBook, edition: string): boolean {
   if (!edition.trim()) return true
@@ -61,7 +63,7 @@ export class LibraryResearch {
 
   private async run(plan: ResearchPlan, signal?: AbortSignal): Promise<ResearchReport> {
     const deadline = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(55_000)])
-    const report: ResearchReport = { schema: 'acuity.research.v1', plan, stage: 'complete', candidates: [], selected: [], evidence: [], gaps: [], limitations: [], coverage: [], calls: 0 }
+    const report: ResearchReport = { schema: 'acuity.research.v1', plan, stage: 'complete', candidates: [], selected: [], evidence: [], gaps: [], limitations: [], coverage: [], calls: 0, searches: [] }
     const progress = (stage: string, message: string) => this.dependencies.onProgress?.({ stage, message })
     const remote = async (input: SacredTextInput): Promise<Row> => {
       signal?.throwIfAborted()
@@ -90,7 +92,7 @@ export class LibraryResearch {
     }
     const available = [...new Set(catalogue.map(book => book.tradition))]
     const trads = [...new Set(plan.traditions.flatMap(want => remoteTraditions(want, available)))].slice(0, 8)
-    const phrases = new Map<string, string>()
+    const hints = new Map<string, string[]>()
     const probes = plan.subquestions.slice(0, 3)
     for (const query of probes) {
       if (deadline.aborted || plan.traditions.length && !trads.length) break
@@ -107,21 +109,28 @@ export class LibraryResearch {
         if (!book || !matches(book, plan)) continue
         const previous = candidateMap.get(book.id)
         candidateMap.set(book.id, { ...book, rank: (previous?.rank ?? 0) + 1 / (20 + index), reason: 'Semantic/literal passage probe plus verified catalogue identity' })
-        const phrase = hit.text.split(/\r?\n/).map((line: string) => line.trim()).find((line: string) => terms(line).length >= 4)
-        if (phrase) phrases.set(book.id, phrase.split(/\s+/).slice(0, 5).join(' ').slice(0, 100))
+        hints.set(book.id, [
+          ...new Set([
+            ...(hints.get(book.id) ?? []), ...terms(hit.text)
+              .filter(term => !/^\d+$/.test(term) && !['chapter', 'section', 'verse', 'page', 'http', 'https', 'www'].includes(term))
+          ])
+        ].slice(0, 16))
       }
       if (plan.phrase) break
     }
     const screened: ScreenedWork[] = [...candidateMap.values()].sort((a, b) => b.rank - a.rank).slice(0, 18)
-      .map(book => ({ title: book.title, remotePath: book.remotePath!, sourceUrl: book.source_url, phrase: phrases.get(book.id) }))
+      .map(book => ({ title: book.title, remotePath: book.remotePath!, sourceUrl: book.source_url, searchTerms: hints.get(book.id) }))
     const local = await this.dependencies.local.discover({ query: plan.subquestions.join(' '), traditions: plan.traditions, works: plan.works, phrase: plan.phrase, screened }, deadline).catch(error => {
       if (signal?.aborted) throw error
       report.limitations.push('Local catalogue unavailable or its discovery time budget expired.')
       return []
     })
-    local.forEach((book, index) => candidateMap.set(book.id, { ...book, rank: 1 / (20 + index), reason: screened.some(lead => screenedWorkMatches(book, lead))
-      ? 'External content screening matched this local catalogue entry; verify the local edition and passages'
-      : 'Local content BM25 and edition metadata' }))
+    local.forEach((book, index) => {
+      const lead = screened.find(lead => screenedWorkMatches(book, lead))
+      candidateMap.set(book.id, { ...book, rank: 1 / (20 + index), reason: lead
+        ? `External content screening identified “${lead.title}”; matched a potential local work by source identity or title similarity. The local edition and passages are verified separately.`
+        : 'Local content BM25 and edition metadata' })
+    })
     report.candidates = [...candidateMap.values()].sort((a, b) => b.rank - a.rank || a.id.localeCompare(b.id))
     progress('select', 'Selecting local text editions with separate coverage for requested traditions')
     const selected = new Map<string, Candidate>()
@@ -148,30 +157,44 @@ export class LibraryResearch {
         report.limitations.push('Retrieval deadline reached; remaining coverage is incomplete.')
         break
       }
-      const before = report.evidence.length
-      const retain = (passages: Passage[]) => report.evidence.push(...passages.filter(passage => passage.origin === 'local'
+      const reads: Passage[][] = []
+      const retain = (passages: Passage[]) => reads.push(passages.filter(passage => passage.origin === 'local'
         && passage.contextVerified && passage.bookId === book.id && passage.path === book.path))
+      const onScan = (scan: LocalSearchSummary) => {
+        report.searches!.push(scan)
+        progress('retrieve', `Searched the full local text of ${book.title}: ${scan.linesScanned} lines, ${scan.matches} matching lines, ${scan.passages} context excerpts`)
+      }
       for (const query of probes) {
         try {
-          retain(await this.dependencies.local.search(book, query, plan.phrase, deadline))
+          retain(await this.dependencies.local.search(book, query, plan.phrase, { signal: deadline, onScan }))
         } catch (error) {
           if (signal?.aborted) throw error
           report.limitations.push(`Could not read ${book.title}; the file may be unavailable or the deadline expired.`)
         }
       }
-      if (report.evidence.length === before && !plan.phrase) {
-        for (const lead of screened.filter(lead => lead.phrase && screenedWorkMatches(book, lead)).slice(0, 2)) {
-          retain(await this.dependencies.local.search(book, '', lead.phrase!, deadline).catch(() => []))
-        }
+      if (!plan.phrase) {
+        const expansion = [...new Set(screened.filter(lead => screenedWorkMatches(book, lead)).flatMap(lead => lead.searchTerms ?? []))].slice(0, 16).join(' ')
+        if (expansion) retain(await this.dependencies.local.search(book, expansion, '', { signal: deadline, onScan }).catch(error => {
+          if (signal?.aborted) throw error
+          report.limitations.push(`Expanded local search did not complete for ${book.title}.`)
+          return []
+        }))
       }
-      if (plan.intent === 'named_work' && report.evidence.length === before && !plan.phrase) {
-        retain(await this.dependencies.local.search(book, '', '', deadline).catch(() => []))
+      if (plan.intent === 'named_work' && !reads.some(passages => passages.length) && !plan.phrase) {
+        retain(await this.dependencies.local.search(book, '', '', { signal: deadline, onScan }).catch(() => []))
         report.limitations.push(`Opening passages read from ${book.title}; this is not a complete-book reading.`)
+      }
+      for (let index = 0; index < Math.max(0, ...reads.map(passages => passages.length)); index++) {
+        for (const passages of reads) if (passages[index]) report.evidence.push(passages[index]!)
       }
       progress('verify', `Verified local context and edition information for ${book.title}`)
     }
     const unique = new Map(report.evidence.map(passage => [passage.id, passage]))
-    report.evidence = [...unique.values()].slice(0, 24)
+    const groups = report.selected.map(book => [...unique.values()].filter(passage => passage.bookId === book.id))
+    report.evidence = []
+    for (let index = 0; index < Math.max(0, ...groups.map(passages => passages.length)); index++) {
+      for (const passages of groups) if (passages[index] && report.evidence.length < 24) report.evidence.push(passages[index]!)
+    }
     for (const subquestion of plan.subquestions) {
       for (const tradition of plan.traditions.length ? plan.traditions : ['all selected traditions']) {
         const relevant = report.evidence.filter(passage => (tradition === 'all selected traditions' || traditionMatches(passage.tradition, tradition) || remoteTraditions(tradition, [passage.tradition]).length)

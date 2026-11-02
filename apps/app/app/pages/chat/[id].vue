@@ -383,6 +383,10 @@ watch(() => chat.status, (newStatus, oldStatus) => {
               <p v-if="part.type === 'data-research'" class="text-xs text-muted mb-3" role="status">
                 {{ (part as any).data.message }}
               </p>
+              <LocalResearch
+                v-else-if="part.type === 'data-research-selection'"
+                :data="(part as any).data"
+              />
               <!-- Markdown only for assistant (XSS prevention) -->
               <MDCCached
                 v-else-if="part.type === 'text' && message.role === 'assistant'"

@@ -28,6 +28,7 @@ const GROUPS: Record<string, string[]> = {
   islam: ['islam', 'islamic', 'sufi', 'sufism', 'isl'],
   judaism: ['jewish', 'judaism', 'kabbalah', 'kab', 'jud'],
   gnosticism: ['gnostic', 'gnosticism', 'hermeticism', 'hermetic', 'gno'],
+  esoteric: ['esoteric', 'esotericism', 'eso'],
   taoism: ['taoist', 'taoism', 'daoist', 'daoism', 'tao'],
 }
 export function normalize(value: string): string {

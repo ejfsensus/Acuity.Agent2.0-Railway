@@ -4,7 +4,8 @@ import { mkdir, open, readFile, readdir, realpath, rename, stat, writeFile } fro
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { parse } from 'yaml'
-import { normalize, terms, traditionMatches } from './plan'
+import { normalize, remoteTraditions, terms, traditionMatches } from './plan'
+import { workNameMatches, workTitleSimilarity } from './work-matching'
 
 export interface LibraryBook {
   id: string
@@ -41,9 +42,11 @@ export interface Passage extends LibraryBook {
 }
 export interface LocalLibrary {
   discover: (request: { query: string, traditions: string[], works: string[], phrase: string, screened?: ScreenedWork[] }, signal?: AbortSignal) => Promise<Array<LibraryBook & { rank: number }>>
-  search: (book: LibraryBook, query: string, phrase: string, signal?: AbortSignal) => Promise<Passage[]>
+  search: (book: LibraryBook, query: string, phrase: string, options?: AbortSignal | LocalSearchOptions) => Promise<Passage[]>
 }
-export interface ScreenedWork { title: string, remotePath: string, sourceUrl: string, phrase?: string }
+export interface LocalSearchSummary { path: string, query: string, phrase: string, linesScanned: number, matches: number, contextLines: number, passages: number }
+export interface LocalSearchOptions { signal?: AbortSignal, onScan?: (scan: LocalSearchSummary) => void }
+export interface ScreenedWork { title: string, remotePath: string, sourceUrl: string, searchTerms?: string[] }
 
 /** A discovery hint identifies a catalogue entry; it never substitutes for reading that local edition. */
 export function screenedWorkMatches(book: LibraryBook, lead: ScreenedWork): boolean {
@@ -51,8 +54,7 @@ export function screenedWorkMatches(book: LibraryBook, lead: ScreenedWork): bool
   const local = book.path.replace(/^docs\/sacred-texts\/source1_ista\//, '').replace(/\.gz$/i, '')
   if (remote && local === remote) return true
   if (lead.sourceUrl && book.source_url && lead.sourceUrl.replace(/\/$/, '') === book.source_url.replace(/\/$/, '')) return true
-  const title = normalize(lead.title)
-  return title.length > 4 && [book.title, ...(book.aliases ?? [])].some(value => normalize(value) === title)
+  return workNameMatches(book, lead.title)
 }
 const VERSION = 1
 const FORMATS = new Set(['.md', '.txt', '.html', '.htm', '.usx', '.pdf', '.epub', '.docx'])
@@ -172,19 +174,41 @@ function bm25(books: IndexedBook[], query: string): Map<string, number> {
   return scores
 }
 
+const CONTEXT_LINES = 12
+interface ContextWindow { lines: string[], start: number, hit: number, score: number }
+function diverseWindows(windows: ContextWindow[], limit: number): ContextWindow[] {
+  const available = [...windows].sort((a, b) => b.score - a.score || a.start - b.start)
+  const chosen: ContextWindow[] = []
+  const maxScore = Math.max(1, ...available.map(window => window.score))
+  const extent = Math.max(1, ...available.map(window => window.start)) - Math.min(0, ...available.map(window => window.start))
+  while (available.length && chosen.length < limit) {
+    available.sort((a, b) => {
+      const rank = (window: ContextWindow) => 0.6 * window.score / maxScore + (chosen.length
+        ? 0.4 * Math.min(...chosen.map(other => Math.abs(window.start - other.start))) / extent : 0)
+      return rank(b) - rank(a) || a.start - b.start
+    })
+    const next = available.shift()!
+    if (chosen.some(other => next.start <= other.start + other.lines.length - 1 && other.start <= next.start + next.lines.length - 1)) continue
+    chosen.push(next)
+  }
+  return chosen
+}
+
 export function createLocalLibrary(root: string, cacheFile: string): LocalLibrary {
-  async function search(book: LibraryBook, query: string, phrase: string, signal?: AbortSignal): Promise<Passage[]> {
+  async function search(book: LibraryBook, query: string, phrase: string, options?: AbortSignal | LocalSearchOptions): Promise<Passage[]> {
+    const { signal, onScan } = options instanceof AbortSignal ? { signal: options, onScan: undefined } : options ?? {}
     if (!book.readable || book.origin !== 'local' || !book.path.startsWith('docs/sacred-texts/')) return []
     const file = await safePath(root, book.path.slice('docs/sacred-texts/'.length))
     if ((await stat(file)).size > 64_000_000) throw new Error('Text exceeds the supported per-file size')
     const stream = createReadStream(file, { encoding: 'utf8', signal })
     const lines = createInterface({ input: stream, crlfDelay: Infinity })
     const needles = [...new Set(terms(query))]
-    const windows: Array<{ lines: string[], start: number, score: number }> = []
+    let windows: ContextWindow[] = []
     const previous: string[] = []
     let number = 0
+    let matches = 0
     let inFrontMatter = false
-    let pending: { lines: string[], start: number, score: number } | undefined
+    let pending: ContextWindow | undefined
     try {
       for await (const raw of lines) {
         signal?.throwIfAborted()
@@ -198,47 +222,64 @@ export function createLocalLibrary(root: string, cacheFile: string): LocalLibrar
           if (line.trim() === '---') inFrontMatter = false
           continue
         }
+        const lower = normalize(line)
+        const words = new Set(lower.split(' '))
+        const score = !query && !phrase ? (!windows.length && !pending && line.trim() ? 1 : 0) : phrase ? (line.toLocaleLowerCase().includes(phrase.toLocaleLowerCase()) ? 100 : 0)
+          : needles.reduce((sum, needle) => sum + (words.has(needle) ? 1 : 0), 0)
+        if (score) matches++
         if (pending) {
           pending.lines.push(line)
-          if (number >= pending.start + 6) {
+          pending.score += score
+          if (number >= pending.hit + CONTEXT_LINES) {
             windows.push(pending)
             pending = undefined
           }
-        }
-        const lower = normalize(line)
-        const score = !query && !phrase ? (line.trim() ? 1 : 0) : phrase ? (line.toLocaleLowerCase().includes(phrase.toLocaleLowerCase()) ? 100 : 0)
-          : needles.reduce((sum, needle) => sum + (lower.split(' ').includes(needle) ? 1 : 0), 0)
-        if (score && !pending) pending = { lines: [...previous, line], start: Math.max(1, number - previous.length), score }
+        } else if (score) pending = { lines: [...previous, line], start: Math.max(1, number - previous.length), hit: number, score }
         previous.push(line)
-        if (previous.length > 3) previous.shift()
-        if (windows.length > 80) windows.sort((a, b) => b.score - a.score).splice(30)
+        if (previous.length > CONTEXT_LINES) previous.shift()
+        if (windows.length > 160) windows = diverseWindows(windows, 80)
       }
       if (pending) windows.push(pending)
     } finally {
       lines.close()
       stream.destroy()
     }
-    return windows.filter(window => !query || phrase || needles.filter(needle => normalize(window.lines.join(' ')).split(' ').includes(needle)).length >= Math.min(2, needles.length)).sort((a, b) => b.score - a.score || a.start - b.start).slice(0, 2).map(window => {
-      const full = window.lines.join('\n')
+    const relevant = windows.filter(window => !query || phrase || needles.filter(needle => normalize(window.lines.join(' ')).split(' ').includes(needle)).length >= Math.min(2, needles.length))
+    const passages = diverseWindows(relevant, 4).sort((a, b) => a.start - b.start).map(window => {
+      const lines = [...window.lines]
+      let { start } = window
+      let anchor = window.hit - start
+      let { length } = lines.join('\n')
+      while (length > 6000 && lines.length > 1) {
+        if (anchor >= lines.length - anchor - 1) {
+          length -= lines.shift()!.length + 1
+          start++
+          anchor--
+        } else length -= lines.pop()!.length + 1
+      }
+      const full = lines.join('\n')
       const at = phrase ? full.toLowerCase().indexOf(phrase.toLowerCase()) : Math.max(0, ...needles.map(term => full.toLowerCase().indexOf(term)).filter(index => index >= 0).slice(0, 1))
-      const offset = full.length > 4000 ? Math.max(0, at - 800) : 0
+      const offset = full.length > 6000 ? Math.max(0, at - 2000) : 0
       return {
-        ...book, bookId: book.id, id: `${book.path}:L${window.start}-${window.start + window.lines.length - 1}`,
-        lineStart: window.start, lineEnd: window.start + window.lines.length - 1,
-        text: full.slice(offset, offset + 4000), contextVerified: true,
+        ...book, bookId: book.id, id: `${book.path}:L${start}-${start + lines.length - 1}`,
+        lineStart: start, lineEnd: start + lines.length - 1,
+        text: full.slice(offset, offset + 6000), contextVerified: true,
       }
     })
+    onScan?.({ path: book.path, query, phrase, linesScanned: number, matches, contextLines: CONTEXT_LINES, passages: passages.length })
+    return passages
   }
   return {
     search,
     discover: async ({ query, traditions, works, phrase, screened = [] }, signal) => {
       const catalogue = await buildLocalCatalogue(root, cacheFile)
-      const scoped = catalogue.books.filter(book => (!traditions.length || traditions.some(t => traditionMatches(book.tradition, t)))
-        && (!works.length || works.some(work => normalize(`${book.title} ${(book.aliases ?? []).join(' ')}`).includes(normalize(work)) || normalize(book.path).includes(normalize(work)))))
+      const scoped = catalogue.books.filter(book => (!traditions.length || traditions.some(t => traditionMatches(book.tradition, t) || remoteTraditions(t, [book.tradition]).length))
+        && (!works.length || works.some(work => workNameMatches(book, work))))
       const scores = bm25(scoped, query)
       let ranked = scoped.map(book => {
         const screen = screened.findIndex(lead => screenedWorkMatches(book, lead))
-        return { ...book, rank: (scores.get(book.id) ?? 0) + (screen >= 0 ? 10_000 / (screen + 1) : 0) }
+        const similarity = screen >= 0 ? Math.max(0.65, workTitleSimilarity(screened[screen]!.title, book.title)) : 0
+        return { ...book, rank: (scores.get(book.id) ?? 0) + (screen >= 0 ? 10_000 * similarity / (screen + 1) : 0) }
       }).sort((a, b) => b.rank - a.rank || a.id.localeCompare(b.id))
       if (phrase) {
         const matches: typeof ranked = []

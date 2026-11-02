@@ -1,4 +1,4 @@
-import { convertToModelMessages, createUIMessageStream, createUIMessageStreamResponse, type LanguageModelUsage, type ModelMessage, type StepResult, type ToolSet, type UIMessage } from 'ai'
+import { convertToModelMessages, createUIMessageStreamResponse, type LanguageModelUsage, type ModelMessage, type StepResult, type ToolSet, type UIMessage } from 'ai'
 import { z } from 'zod'
 import { db, schema } from '@nuxthub/db'
 import { and, eq } from 'drizzle-orm'
@@ -7,6 +7,7 @@ import { useLogger } from 'evlog'
 import { createSourceAgent, createAdminAgent, setAIGatewayMetadata, INVALID_RESPONSE_MESSAGE, generateFinalAnswer, buildChatSystemPrompt, ADMIN_SYSTEM_PROMPT, researchToolResult, type ResearchReport } from '@savoir/agent'
 import { createLibraryResearch } from '../../utils/library-research'
 import { completeResponseStream } from '../../utils/chat/complete-response'
+import { createChatResponseStream } from '../../utils/chat/response-stream'
 import { forwardAuthHeaders } from '../../utils/chat/forward-auth'
 import { generateTitle } from '../../utils/chat/generate-title'
 import { getAgentConfig } from '../../utils/agent-config'
@@ -181,13 +182,15 @@ export default defineEventHandler(async (event) => {
         ? INVALID_RESPONSE_MESSAGE
         : 'The response could not be completed. Please try again.'
     }
-    const stream = createUIMessageStream({
+    const stream = createChatResponseStream({
       onError: onResponseError,
       execute: async ({ writer }) => {
         emitResearch = (stage, message) => writer.write({ type: 'data-research', id: 'research-progress', data: { stage, message } })
         const passes: unknown[] = []
         emitSelection = report => {
-          passes.push({ plan: report.plan, selected: report.selected.map(({ id, title, tradition, edition, translator, origin, reason }) => ({ id, title, tradition, edition, translator, origin, reason })), coverage: report.coverage, gaps: report.gaps, limitations: report.limitations, calls: report.calls })
+          passes.push({ plan: report.plan, selected: report.selected.map(({ id, title, path, tradition, edition, translator, origin, reason }) => ({ id, title, path, tradition, edition, translator, origin, reason })), searches: report.searches,
+            evidence: report.evidence.map(({ bookId, id, lineStart, lineEnd }) => ({ bookId, id, lineStart, lineEnd })),
+            coverage: report.coverage, gaps: report.gaps, limitations: report.limitations, calls: report.calls })
           writer.write({ type: 'data-research-selection', id: 'research-selection', data: { passes: [...passes] } })
         }
         const modelMessages = await convertToModelMessages(messages)

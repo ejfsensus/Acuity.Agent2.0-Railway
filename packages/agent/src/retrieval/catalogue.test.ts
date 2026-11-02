@@ -94,3 +94,54 @@ test('literal discovery greps screened local works first and widens only after a
     assert.match(found[0]!.path, /chr\/care.txt$/)
   })
 })
+
+test('screening finds a differently named local edition and expands beyond its remote excerpt', async () => {
+  await fixture(async (root, cache) => {
+    const dir = 'source6_ancient_wisdom_atlas/hermeticism'
+    await mkdir(join(root, dir), { recursive: true })
+    const body = Array.from({ length: 200 }, (_, index) => `A quiet passage ${index + 1}.`)
+    body[20] = 'Divine providence attends the seeker.'
+    body[140] = 'The creator keeps watch over living beings in all their actions.'
+    body[150] = 'Human vigilance answers that care without erasing free choice.'
+    const source = `---\ntitle: The Divine Pymander\ntradition: Hermeticism\nprovenance:\n  translator: STAGING TEST Local Translator\n  edition: 1650\n---\n${body.join('\n')}\n`
+    await writeFile(join(root, dir, 'pymander.md'), source)
+    const engine = new LibraryResearch({ local: createLocalLibrary(root, cache), remote: input => {
+      if (input.action === 'list_books') return Promise.resolve({ books: [{ book: 'hermeticum', path: 'different-corpus/hermes.txt.gz', title: 'Corpus Hermeticum', tradition: 'Hermeticism', status: 'done' }] })
+      return Promise.resolve({ results: [{ book: 'hermeticum', id: 'different-corpus/hermes.txt.gz#00001', text: 'The creator watches living beings.' }] })
+    } })
+    const report = await engine.initial({ ...fallbackPlan('divine providence'), intent: 'named_work', works: ['Corpus Hermeticum'], edition: 'STAGING TEST Local Translator 1650' })
+    assert.equal(report.selected.length, 1)
+    assert.match(report.selected[0]!.title, /Pymander/)
+    assert.match(report.selected[0]!.reason, /Corpus Hermeticum/)
+    assert.ok(report.evidence.some(passage => passage.text.includes('Divine providence')))
+    assert.ok(report.evidence.some(passage => passage.text.includes('Human vigilance')))
+    assert.ok(report.evidence.every(passage => passage.origin === 'local' && passage.translator === 'STAGING TEST Local Translator'))
+    assert.equal(report.searches?.length, 2)
+    assert.ok(report.searches?.every(search => search.linesScanned === source.split('\n').length - 1 && search.contextLines === 12))
+    assert.ok(report.searches?.some(search => !search.phrase && search.query.includes('creator')))
+  })
+})
+
+test('full-file scans retain separated matches and wider local context with exact line locators', async () => {
+  await fixture(async (root, cache) => {
+    const path = 'source6_ancient_wisdom_atlas/hinduism/whole.md'
+    const body = Array.from({ length: 300 }, (_, index) => `STAGING TEST surrounding line ${index + 1}.`)
+    for (const index of [30, 100, 190, 270]) body[index] = `Divine light is described here at line ${index + 1}.`
+    await writeFile(join(root, path), `# STAGING TEST Whole\n${body.join('\n')}\n`)
+    const library = createLocalLibrary(root, cache)
+    const books = await library.discover({ query: 'divine light', traditions: [], works: ['Whole'], phrase: '' })
+    let scanned = 0
+    const passages = await library.search(books[0]!, 'divine light', '', { onScan: search => {
+      scanned = search.linesScanned
+      assert.equal(search.matches, 4)
+    } })
+    assert.equal(scanned, 301)
+    assert.equal(passages.length, 4)
+    assert.ok(passages.some(passage => passage.text.includes('surrounding line 281.')))
+    for (const passage of passages) {
+      assert.equal(passage.lineEnd! - passage.lineStart! + 1, 25)
+      const lines = ['# STAGING TEST Whole', ...body]
+      assert.equal(passage.text, lines.slice(passage.lineStart! - 1, passage.lineEnd).join('\n'))
+    }
+  })
+})
