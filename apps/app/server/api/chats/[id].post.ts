@@ -1,18 +1,24 @@
-import { convertToModelMessages, createUIMessageStream, createUIMessageStreamResponse, type LanguageModelUsage, type ModelMessage, type StepResult, type ToolSet, type UIMessage } from 'ai'
+import { convertToModelMessages, createUIMessageStreamResponse, type LanguageModelUsage, type ModelMessage, type StepResult, type ToolSet, type UIMessage } from 'ai'
 import { z } from 'zod'
 import { db, schema } from '@nuxthub/db'
 import { and, eq } from 'drizzle-orm'
 import { createSavoir } from '@savoir/sdk'
 import { useLogger } from 'evlog'
-import { createSourceAgent, createAdminAgent, setAIGatewayMetadata, INVALID_RESPONSE_MESSAGE, generateFinalAnswer, buildChatSystemPrompt, ADMIN_SYSTEM_PROMPT, researchTools } from '@savoir/agent'
+import { createSourceAgent, createAdminAgent, setAIGatewayMetadata, INVALID_RESPONSE_MESSAGE, generateFinalAnswer, buildChatSystemPrompt, ADMIN_SYSTEM_PROMPT, researchToolResult, type ResearchReport } from '@savoir/agent'
+import { createLibraryResearch } from '../../utils/library-research'
 import { completeResponseStream } from '../../utils/chat/complete-response'
+import { createChatResponseStream } from '../../utils/chat/response-stream'
 import { forwardAuthHeaders } from '../../utils/chat/forward-auth'
 import { generateTitle } from '../../utils/chat/generate-title'
 import { getAgentConfig } from '../../utils/agent-config'
 import { KV_KEYS } from '../../utils/sandbox/types'
 import { adminTools } from '../../utils/chat/admin-tools'
-import { checkRateLimit, incrementRateLimit } from '../../utils/rate-limit'
+import { checkRateLimit, incrementRateLimit, isRateLimited, isServiceAccount } from '../../utils/rate-limit'
+import { buildSourcesChunk, labelCitedSources, sourcesFromToolResults, type ToolResultLike } from '../../utils/chat/collect-sources'
+import { libraryAttributions } from '../../utils/attribution'
 import { appKvGet, appKvSet } from '../../utils/app-kv'
+import { assertByokReady, prepareByok } from '../../utils/byok'
+import { describeOpenRouterError, invalidateByok } from '../../utils/byok-core'
 
 defineRouteMeta({
   openAPI: {
@@ -67,8 +73,21 @@ export default defineEventHandler(async (event) => {
       throw createError({ statusCode: 403, statusMessage: 'Admin access required', data: { why: 'This chat is in admin mode and requires the admin role', fix: 'Contact an administrator to be granted access' } })
     }
 
+    const serviceAccount = isServiceAccount(user.email)
+    if (serviceAccount) {
+      // Acuity.Search relays questions for its own users; it names them with an opaque id.
+      const onBehalfOf = getHeader(event, 'x-acuity-on-behalf-of')?.slice(0, 120)
+      requestLog.set({ serviceAccount: true, ...(onBehalfOf && { onBehalfOf }) })
+    }
+
+    // Open edition: answers run on the member's own OpenRouter key (admin-mode
+    // operator chats stay on Acuity's provider). Checked before anything is stored.
+    const byok = await prepareByok(event, user, { operator: isAdminChat })
+    requestLog.set({ byok: byok.required ? (byok.operator ? 'operator' : byok.openrouter ? 'member-key' : 'missing') : 'off' })
+    assertByokReady(byok)
+
     let rateLimitInfo: { allowed: boolean, remaining: number, limit: number } | undefined
-    if (user.role !== 'admin') {
+    if (isRateLimited(user)) {
       rateLimitInfo = await checkRateLimit(user.id)
       if (!rateLimitInfo.allowed) {
         throw createError({ statusCode: 429, statusMessage: 'Rate limit exceeded', data: { why: `You have reached the daily limit of ${rateLimitInfo.limit} messages`, fix: 'Wait until tomorrow or contact an administrator' } })
@@ -87,7 +106,9 @@ export default defineEventHandler(async (event) => {
 
     let effectiveModel = model
 
-    const existingSessionId = await appKvGet<string>(KV_KEYS.ACTIVE_SANDBOX_SESSION)
+    // One sandbox session per chat: concurrent chats must not share a shell or its working state.
+    const sandboxKey = KV_KEYS.chatSandboxSession(chat.id)
+    const existingSessionId = await appKvGet<string>(sandboxKey)
     if (existingSessionId) {
       requestLog.set({ sandboxSessionId: existingSessionId })
     }
@@ -99,8 +120,15 @@ export default defineEventHandler(async (event) => {
     })
 
     let researchMessages: ModelMessage[] = []
+    const toolResults: ToolResultLike[] = []
+    const researchReports: ResearchReport[] = []
+    let emitResearch: ((stage: string, message: string) => void) | undefined
+    let emitSelection: ((report: ResearchReport) => void) | undefined
     const onStepFinish = (step: StepResult<ToolSet>) => {
       researchMessages = step.response.messages
+      for (const result of step.toolResults ?? []) {
+        toolResults.push({ toolName: result.toolName, output: (result as { output?: unknown }).output })
+      }
     }
     const agent = isAdminChat
       ? createAdminAgent({
@@ -109,6 +137,15 @@ export default defineEventHandler(async (event) => {
       })
       : createSourceAgent({
         tools: savoir.tools,
+        research: createLibraryResearch({
+          onProgress: ({ stage, message }) => emitResearch?.(stage, message),
+          onReport: (report) => {
+            researchReports.push(report)
+            emitSelection?.(report)
+            toolResults.push({ toolName: 'library_research', output: researchToolResult(report) })
+            requestLog.set({ researchSelected: report.selected.length, researchVerified: report.evidence.length, researchGaps: report.gaps.length, researchCalls: report.calls })
+          },
+        }),
         getAgentConfig,
         onStepFinish,
         messages,
@@ -149,13 +186,30 @@ export default defineEventHandler(async (event) => {
     const onResponseError = (error: unknown) => {
       responseFailed = true
       requestLog.error(error instanceof Error ? error : new Error(String(error)))
+      if (byok.openrouter) {
+        const described = describeOpenRouterError(error)
+        if (described) {
+          // A rejected key may since have been replaced in the profile.
+          if (described.status === 401 && byok.identity) invalidateByok(byok.identity)
+          return described.message
+        }
+      }
+      if (error instanceof Error && (error as { code?: string }).code === 'BYOK_KEY_REQUIRED') return error.message
       return error instanceof Error && error.message === INVALID_RESPONSE_MESSAGE
         ? INVALID_RESPONSE_MESSAGE
         : 'The response could not be completed. Please try again.'
     }
-    const stream = createUIMessageStream({
+    const stream = createChatResponseStream({
       onError: onResponseError,
       execute: async ({ writer }) => {
+        emitResearch = (stage, message) => writer.write({ type: 'data-research', id: 'research-progress', data: { stage, message } })
+        const passes: unknown[] = []
+        emitSelection = report => {
+          passes.push({ plan: report.plan, selected: report.selected.map(({ id, title, path, tradition, edition, translator, origin, reason }) => ({ id, title, path, tradition, edition, translator, origin, reason })), searches: report.searches,
+            evidence: report.evidence.map(({ bookId, id, lineStart, lineEnd }) => ({ bookId, id, lineStart, lineEnd })),
+            coverage: report.coverage, gaps: report.gaps, limitations: report.limitations, calls: report.calls })
+          writer.write({ type: 'data-research-selection', id: 'research-selection', data: { passes: [...passes] } })
+        }
         const modelMessages = await convertToModelMessages(messages)
         const result = await agent.stream({
           messages: modelMessages,
@@ -163,24 +217,48 @@ export default defineEventHandler(async (event) => {
           abortSignal: abortController.signal,
         })
         usagePromise = result.totalUsage
+        let answerText = ''
+        // Emits the structured sources (acuity.agent-sources.v1) just before `finish`, so they are
+        // persisted with the assistant message and visible to API callers in the stream and in GET.
+        const withSources = new TransformStream<any, any>({
+          transform(chunk, controller) {
+            if (chunk?.type === 'text-delta' && typeof chunk.delta === 'string') answerText += chunk.delta
+            if (chunk?.type === 'finish' && !isAdminChat) {
+              try {
+                const sources = labelCitedSources(sourcesFromToolResults(toolResults, libraryAttributions()), answerText)
+                if (sources.length) controller.enqueue(buildSourcesChunk(sources))
+                requestLog.set({ sourcesCollected: sources.length, sourcesCited: sources.filter(source => source.cited).length })
+              } catch (error) {
+                requestLog.set({ sourcesError: error instanceof Error ? error.message : String(error) })
+              }
+            }
+            controller.enqueue(chunk)
+          },
+        })
         writer.merge(completeResponseStream({
-          stream: result.toUIMessageStream({ onError: onResponseError }),
+          stream: result.toUIMessageStream({ onError: onResponseError, sendReasoning: false }),
           abortSignal: abortController.signal,
           onError: onResponseError,
+          finalAnswerOnly: !isAdminChat,
           recover: async () => {
-            requestLog.set({ synthesisRecovery: true, completedResearchMessages: researchMessages.length })
+            emitResearch?.('synthesize', 'Writing the answer from the retrieved evidence')
+            requestLog.set({ synthesisStarted: true, synthesisPasses: researchReports.length, completedResearchMessages: researchMessages.length })
+            const config = isAdminChat ? undefined : await getAgentConfig()
             const final = await generateFinalAnswer({
               model: effectiveModel,
-              messages: [...modelMessages, ...researchMessages],
-              tools: (isAdminChat ? adminTools : { ...savoir.tools, ...researchTools }) as ToolSet,
-              system: isAdminChat ? ADMIN_SYSTEM_PROMPT : buildChatSystemPrompt(await getAgentConfig()),
+              messages: researchReports.length ? modelMessages : [...modelMessages, ...researchMessages],
+              tools: (isAdminChat ? adminTools : savoir.tools) as ToolSet,
+              system: isAdminChat ? ADMIN_SYSTEM_PROMPT : buildChatSystemPrompt(config!),
+              reports: researchReports,
+              temperature: config?.temperature,
               abortSignal: abortController.signal,
             })
             recoveryUsage = final.totalUsage
-            if (final.text.trim()) responseFailed = false
-            return final.text
+            responseFailed = final.status !== 'complete'
+            requestLog.set({ synthesisStatus: final.status })
+            return { text: final.text, finishReason: final.status === 'complete' ? 'stop' as const : 'error' as const }
           },
-        }))
+        }).pipeThrough(withSources))
 
         const title = await titleTask
         if (title) {
@@ -210,11 +288,11 @@ export default defineEventHandler(async (event) => {
         if (!isAdminChat) {
           const currentSessionId = savoir.getSessionId()
           if (currentSessionId) {
-            await appKvSet(KV_KEYS.ACTIVE_SANDBOX_SESSION, currentSessionId)
+            await appKvSet(sandboxKey, currentSessionId, { ttl: 60 * 60 })
           }
         }
 
-        if (user.role !== 'admin') {
+        if (isRateLimited(user)) {
           await incrementRateLimit(user.id)
         }
 

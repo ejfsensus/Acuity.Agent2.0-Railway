@@ -1,8 +1,9 @@
 // Observability
-export { enterAIContext, setAIGatewayMetadata, resolveGatewayMetadata } from './core/observe'
+export { enterAIContext, setAIGatewayMetadata, resolveGatewayMetadata, resolveModelWrapper, setPaidToolsAllowed, paidToolsAllowed } from './core/observe'
 export type { GatewayMetadata } from './core/observe'
 export { toolProtocolGuard, hasToolProtocol, INVALID_RESPONSE_MESSAGE } from './core/protocol-guard'
 export { generateFinalAnswer } from './core/final-answer'
+export { isSubstantiveAnswer, SYNTHESIS_FAILURE_MESSAGE } from './core/synthesis'
 
 // Tools
 export { braveLlmContextTool, braveWebSearchTool, webSearchTool } from './tools/web-search'
@@ -25,6 +26,8 @@ export {
   getConfiguredModels,
   getModelFallbackOptions,
   buildProviderOptions,
+  buildGenerationSettings,
+  DEFAULT_TEMPERATURE,
   buildGatewayProviderOptions,
   DEFAULT_MODEL,
   ROUTER_MODEL,
@@ -45,3 +48,11 @@ export type {
   AgentCallOptions,
 } from './types'
 export type { AgentConfig } from './router/schema'
+
+export { LibraryResearch, researchContext, researchToolResult } from './retrieval/controller'
+export type { ResearchReport, ResearchDependencies, ResearchEvent } from './retrieval/controller'
+export { buildLocalCatalogue, createLocalLibrary } from './retrieval/catalogue'
+export type { LibraryBook, LocalLibrary, Passage } from './retrieval/catalogue'
+export { fallbackPlan, researchPlanSchema, isLibraryPlan } from './retrieval/plan'
+export type { ResearchPlan } from './retrieval/plan'
+export { requestSacredText, SacredTextError } from './tools/sacred-text'

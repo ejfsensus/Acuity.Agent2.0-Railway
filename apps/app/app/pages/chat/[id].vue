@@ -380,9 +380,16 @@ watch(() => chat.status, (newStatus, oldStatus) => {
               :animated="chat.status === 'streaming'"
             />
             <template v-for="(part, index) in getContentParts(message)" :key="partKey(message.id, part, index)">
+              <p v-if="part.type === 'data-research'" class="text-xs text-muted mb-3" role="status">
+                {{ (part as any).data.message }}
+              </p>
+              <LocalResearch
+                v-else-if="part.type === 'data-research-selection'"
+                :data="(part as any).data"
+              />
               <!-- Markdown only for assistant (XSS prevention) -->
               <MDCCached
-                v-if="part.type === 'text' && message.role === 'assistant'"
+                v-else-if="part.type === 'text' && message.role === 'assistant'"
                 :value="part.text"
                 :cache-key="`${message.id}-${index}`"
                 :components
@@ -405,6 +412,8 @@ watch(() => chat.status, (newStatus, oldStatus) => {
             </template>
           </template>
         </UChatMessages>
+
+        <ByokNotice class="mb-2" />
 
         <UChatPrompt
           v-model="input"

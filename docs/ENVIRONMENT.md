@@ -12,6 +12,8 @@ Production runs on Railway. See [Railway deployment](RAILWAY-DEPLOYMENT.md) for 
 | `NUXT_PUBLIC_SITE_URL` | The same canonical origin for browser auth, callbacks, links, and attachments. Use `http://localhost:3000` locally. |
 | `PUBLIC_SIGNUP_ENABLED` | Defaults to `false`. Prepared public email/password registration and authenticated-user access; keep closed until BYOK enforcement is implemented. |
 | `AUTHORIZED_USER_EMAILS` | Comma-separated access allowlist; defaults to `developments@sensusinvista.ltd`. |
+| `AGENT_SERVICE_ACCOUNT_EMAILS` | Comma-separated member accounts used by other Acuity services (e.g. Search's Sacred Texts relay). Exempt from the daily question limit; still need to be in `AUTHORIZED_USER_EMAILS`; never admins. |
+| `AGENT_DAILY_MESSAGE_LIMIT` | Questions per non-admin user per UTC day (default 15). Each question counts once. |
 | `POSTGRES_URL` | Railway Postgres connection string. `POSTGRESQL_URL` and `DATABASE_URL` are accepted aliases. |
 
 The allowlist does not create an account. Public signup remains disabled in the deployed environment. See [BYOK and signup rollout](plans/BYOK-AUTH-API.md) before activating the prepared switch. Existing email/password accounts persist in Postgres. Startup applies the migration journal, including authentication ID defaults and application KV tables. PGlite is a development fallback. Production images must build with `NUXT_HUB_DB_DRIVER=postgres-js` as configured in the Dockerfile.
@@ -20,7 +22,9 @@ GitHub login is optional and separate from repository synchronization:
 
 | Variable | Purpose |
 | --- | --- |
-| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub user authentication credentials. |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub user authentication credentials (kept as a fallback during unified login). |
+| `ACUITY_OIDC_ISSUER`, `ACUITY_OIDC_CLIENT_ID`, `ACUITY_OIDC_CLIENT_SECRET` | Unified login through the Acuity identity provider (`https://auth.acuity.institute/api/auth`). Register the "agent" application in the IdP admin; redirect URI `<BETTER_AUTH_URL>/api/auth/callback/acuity`. New identities need `email_verified` and must pass `AUTHORIZED_USER_EMAILS` (unless public sign-up). Existing accounts link by verified email. |
+| `AUTH_LOCAL_LOGIN_ENABLED` | Email/password sign-in fallback. Default on; `false` hides the form and blocks `/api/auth/sign-in/email` only while the Acuity IdP is configured. |
 | `NUXT_PUBLIC_GITHUB_LOGIN_ENABLED=true` | Runtime flag displaying GitHub sign-in. |
 
 Configure the GitHub callback as `https://agent.acuity.institute/api/auth/callback/github`. The GitHub App installation ID/private key used for source access does not replace the login client credentials.
@@ -45,7 +49,9 @@ The production service uses DeepSeek's OpenAI-compatible API:
 
 Generic aliases `AI_BASE_URL`, `AI_API_KEY`, `AI_MODELS`, `AI_DEFAULT_MODEL`, and `AI_ROUTER_MODEL` are also accepted. Keep model IDs valid for the selected provider. Gateway mode instead requires `AI_GATEWAY_API_KEY` on Railway; Railway does not supply Vercel OIDC credentials.
 
-The selected chat model is passed into the agent call. DeepSeek final synthesis disables further tool use and thinking, and explicitly requests an answer using the retrieved evidence.
+The selected chat model is passed into the agent call. Direct DeepSeek research explicitly uses high reasoning effort, with a 16,384-token allowance per generation (including reasoning). The reserved final synthesis step disables further tool use and thinking, and explicitly requests an answer using the retrieved evidence. Recovery synthesis has an 8,192-token allowance. Routing uses thinking off, temperature 0 and at most 2,048 output tokens; title generation uses thinking off, temperature 0.2 and at most 64 output tokens.
+
+The administrator's saved temperature is applied to supported non-thinking answer generation, including a saved value of 0. New/reset application configurations default to 0.2; existing saved preferences are retained. DeepSeek thinking ignores temperature and presence/frequency penalties, so the request transform removes those fields while thinking. No top-p override is set. See the [routing and retrieval review](plans/AGENT-RETRIEVAL-REVIEW-2026-11-01.md) for the source-selection proposal and settings rationale.
 
 ## Structured sacred-text retrieval
 
@@ -91,3 +97,30 @@ Discord uses `NUXT_DISCORD_BOT_TOKEN`, `NUXT_DISCORD_PUBLIC_KEY`, `NUXT_DISCORD_
 See [External API access](EXTERNAL-API.md) for personal keys, JSON corpus retrieval, hosted-agent SSE and caller-owned provider billing.
 
 External SDK clients use `SAVOIR_API_URL=https://agent.acuity.institute` and an administrator-created `SAVOIR_API_KEY`. Never commit real secrets or put them in `NUXT_PUBLIC_*` variables.
+
+
+The staged library controller runs automatically for library inquiries in both web chat and bots. See [Retrieval workflow](RETRIEVAL-WORKFLOW.md) for the catalogue cache, source constraints, progress/citation stream, optional index revision cache key, and live acceptance checklist.
+
+
+## Open edition: members' own keys
+
+| Variable | Purpose |
+| --- | --- |
+| `ACUITY_BYOK_MODE` | `required` (default): member chats run on the member's own OpenRouter key and model, fetched from their Acuity profile. `off`: legacy, deployment keys for everyone. |
+| `ACUITY_BYOK_URL` | acuity-auth on the private network (base URL, no path). |
+| `ACUITY_BYOK_SERVICE_TOKEN` | Equals `BYOK_SERVICE_TOKEN_AGENT` on acuity-auth. Secret. |
+| `ACUITY_BYOK_PROFILE_URL` | Profile page members are sent to (default `https://auth.acuity.institute/account`). |
+| `ACUITY_BYOK_CACHE_MS` | In-memory cache for a member's key (default 60000). |
+| `OPENROUTER_API_BASE` | Default `https://openrouter.ai/api/v1`. |
+
+How it works: `server/middleware/ai-observe.ts` installs a model wrapper that,
+in the open edition, builds an OpenRouter model from the key `prepareByok()`
+resolved for this request (`server/utils/byok.ts`). Members are identified by
+their linked Acuity login (OIDC subject); Acuity.Search's service account may
+name the member it relays for with `x-acuity-byok-member` (verified email).
+Without a key the chat returns `403 BYOK_KEY_REQUIRED` with the profile link and
+the UI shows a prompt; nothing ever falls back to the deployment keys. Brave web
+search is withheld for member requests (`setPaidToolsAllowed(false)`). The
+Discord bot has no member identity and so does not answer in the open edition.
+Admin-mode chats and admin OCR are operator tooling and keep the deployment
+provider. OpenRouter 401/402/429/404 are shown as plain-English messages.

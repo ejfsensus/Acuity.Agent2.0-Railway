@@ -1,5 +1,6 @@
 import { tool } from 'ai'
 import { z } from 'zod'
+import { paidToolsAllowed } from '../core/observe'
 
 const BRAVE_WEB_SEARCH_URL = 'https://api.search.brave.com/res/v1/web/search'
 const BRAVE_LLM_CONTEXT_URL = 'https://api.search.brave.com/res/v1/llm/context'
@@ -43,6 +44,7 @@ async function callBrave<T>(
   params: Record<string, string | number | boolean | undefined>,
   abortSignal?: AbortSignal,
 ): Promise<T> {
+  if (!paidToolsAllowed()) throw new Error('Web search is not available for this request.')
   const apiKey = process.env.BRAVE_API_KEY
   if (!apiKey) throw new Error('BRAVE_API_KEY is not set')
 

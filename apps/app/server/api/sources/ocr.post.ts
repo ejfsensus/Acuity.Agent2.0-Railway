@@ -1,9 +1,10 @@
-import { generateText, Output } from 'ai'
+import { generateText, Output, type LanguageModel } from 'ai'
 import { z } from 'zod'
-import { DEFAULT_MODEL, ROUTER_MODEL, setAIGatewayMetadata } from '@savoir/agent'
+import { DEFAULT_MODEL, ROUTER_MODEL, resolveModelWrapper, setAIGatewayMetadata } from '@savoir/agent'
 import type { SourceOcrItem } from '#shared/utils/source-ocr'
 import { IMAGE_OPTIMIZATION_CONFIG } from '#shared/utils/file'
 import { optimizeImage } from '~~/server/utils/image/optimize'
+import { assertByokReady, prepareByok, type ByokState } from '~~/server/utils/byok'
 
 const bodySchema = z.object({
   images: z.array(z.string()).optional().default([]),
@@ -131,7 +132,7 @@ async function extractFromImage(image: string) {
   }
 
   const { output } = await generateText({
-    model: useAI().wrap(DEFAULT_MODEL),
+    model: ocrModel(DEFAULT_MODEL),
     output: Output.object({ schema: sourceOcrSchema }),
     messages: [
       {
@@ -146,9 +147,20 @@ async function extractFromImage(image: string) {
   return output?.sources || []
 }
 
+/**
+ * Open edition: members' OCR runs on their own OpenRouter key (via the request
+ * context); admins' library tooling stays on Acuity's provider as before.
+ */
+function ocrModel(model: string) {
+  const state = useEvent().context.byok as ByokState | undefined
+  return state?.required && !state.operator
+    ? resolveModelWrapper()(model) as LanguageModel
+    : useAI().wrap(model)
+}
+
 async function extractFromConfig(config: { filename: string, content: string }) {
   const { output } = await generateText({
-    model: useAI().wrap(ROUTER_MODEL),
+    model: ocrModel(ROUTER_MODEL),
     output: Output.object({ schema: sourceOcrSchema }),
     messages: [
       {
@@ -163,6 +175,7 @@ async function extractFromConfig(config: { filename: string, content: string }) 
 export default defineEventHandler(async (event) => {
   const { user } = await requireAuthorizedUser(event)
   setAIGatewayMetadata({ userId: user.id, tags: ['web-chat'] })
+  assertByokReady(await prepareByok(event, user, { operator: user.role === 'admin' }))
 
   const { images, configs } = await readValidatedBody(event, bodySchema.parse)
 

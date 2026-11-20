@@ -11,6 +11,8 @@ interface AIContextStore {
   wrap: WrapFn
   userId?: string
   tags?: string[]
+  /** False when tools billed to the deployment (e.g. Brave web search) must not run. */
+  paidTools?: boolean
 }
 
 const aiContext = new AsyncLocalStorage<AIContextStore>()
@@ -34,4 +36,17 @@ export function resolveModelWrapper(): WrapFn {
 export function resolveGatewayMetadata(): GatewayMetadata {
   const ctx = aiContext.getStore()
   return { userId: ctx?.userId, tags: ctx?.tags }
+}
+
+/**
+ * Open edition: members bring their own AI key, so tools that would spend the
+ * deployment's own paid keys (Brave web search) are withheld for this request.
+ */
+export function setPaidToolsAllowed(allowed: boolean): void {
+  const ctx = aiContext.getStore()
+  if (ctx) ctx.paidTools = allowed
+}
+
+export function paidToolsAllowed(): boolean {
+  return aiContext.getStore()?.paidTools !== false
 }
