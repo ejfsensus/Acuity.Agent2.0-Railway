@@ -100,3 +100,27 @@ External SDK clients use `SAVOIR_API_URL=https://agent.acuity.institute` and an 
 
 
 The staged library controller runs automatically for library inquiries in both web chat and bots. See [Retrieval workflow](RETRIEVAL-WORKFLOW.md) for the catalogue cache, source constraints, progress/citation stream, optional index revision cache key, and live acceptance checklist.
+
+
+## Open edition: members' own keys
+
+| Variable | Purpose |
+| --- | --- |
+| `ACUITY_BYOK_MODE` | `required` (default): member chats run on the member's own OpenRouter key and model, fetched from their Acuity profile. `off`: legacy, deployment keys for everyone. |
+| `ACUITY_BYOK_URL` | acuity-auth on the private network (base URL, no path). |
+| `ACUITY_BYOK_SERVICE_TOKEN` | Equals `BYOK_SERVICE_TOKEN_AGENT` on acuity-auth. Secret. |
+| `ACUITY_BYOK_PROFILE_URL` | Profile page members are sent to (default `https://auth.acuity.institute/account`). |
+| `ACUITY_BYOK_CACHE_MS` | In-memory cache for a member's key (default 60000). |
+| `OPENROUTER_API_BASE` | Default `https://openrouter.ai/api/v1`. |
+
+How it works: `server/middleware/ai-observe.ts` installs a model wrapper that,
+in the open edition, builds an OpenRouter model from the key `prepareByok()`
+resolved for this request (`server/utils/byok.ts`). Members are identified by
+their linked Acuity login (OIDC subject); Acuity.Search's service account may
+name the member it relays for with `x-acuity-byok-member` (verified email).
+Without a key the chat returns `403 BYOK_KEY_REQUIRED` with the profile link and
+the UI shows a prompt; nothing ever falls back to the deployment keys. Brave web
+search is withheld for member requests (`setPaidToolsAllowed(false)`). The
+Discord bot has no member identity and so does not answer in the open edition.
+Admin-mode chats and admin OCR are operator tooling and keep the deployment
+provider. OpenRouter 401/402/429/404 are shown as plain-English messages.

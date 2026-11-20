@@ -8,7 +8,7 @@ import { finalAnswerMessages, researchStepBudget, shouldForceTextOnlyStep } from
 import { LibraryResearch, researchContext } from '../retrieval/controller'
 import { fallbackPlan, isLibraryPlan } from '../retrieval/plan'
 import { researchTools } from '../tools/research'
-import { resolveModelWrapper, resolveGatewayMetadata } from '../core/observe'
+import { paidToolsAllowed, resolveModelWrapper, resolveGatewayMetadata } from '../core/observe'
 import type { AgentCallOptions, AgentExecutionContext, CreateAgentOptions } from '../types'
 
 export function createAgent({
@@ -42,6 +42,11 @@ export function createAgent({
       const effectiveMaxSteps = research ? Math.min(12, researchStepBudget(routerConfig.maxSteps, agentConfig.maxStepsMultiplier)) : researchStepBudget(routerConfig.maxSteps, agentConfig.maxStepsMultiplier)
       let evidenceContext = ''
       let effectiveTools = { ...tools, ...researchTools } as ToolSet
+      if (!paidToolsAllowed()) {
+        // Brave runs on the deployment's key; members' requests do without it.
+        const { web_search: _web, brave_llm_context: _context, ...freeTools } = effectiveTools
+        effectiveTools = freeTools
+      }
       if (research && isLibraryPlan(plan)) {
         const controller = new LibraryResearch(research)
         const report = await controller.initial(plan, settings.abortSignal)

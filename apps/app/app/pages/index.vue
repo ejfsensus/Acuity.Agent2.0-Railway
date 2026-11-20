@@ -150,6 +150,8 @@ const quickChats = computed(() => mode.value === 'admin' ? adminQuickChats : cha
             </p>
           </div>
 
+          <ByokNotice class="mb-2" />
+
           <UChatPrompt
             v-model="input"
             :status="loading ? 'streaming' : 'ready'"

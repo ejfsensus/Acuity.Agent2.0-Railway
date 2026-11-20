@@ -1,5 +1,7 @@
 <script setup lang="ts">
 const { model, models, formatModelName } = useModels()
+// Open edition: the member's model is chosen in their Acuity profile instead.
+const { data: byok } = useByok()
 
 const providerIcons: Record<string, string> = {
   openai: 'i-simple-icons-openai',
@@ -25,6 +27,7 @@ const items = computed(() => models.map(m => ({
 
 <template>
   <USelectMenu
+    v-if="!byok?.required"
     v-model="model"
     :items
     size="sm"

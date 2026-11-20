@@ -2,7 +2,7 @@ import { generateText, type UIMessage, type LanguageModel } from 'ai'
 import { db, schema } from '@nuxthub/db'
 import { eq } from 'drizzle-orm'
 import { log } from 'evlog'
-import { ROUTER_MODEL, buildGenerationSettings } from '@savoir/agent'
+import { ROUTER_MODEL, buildGenerationSettings, resolveModelWrapper } from '@savoir/agent'
 
 interface GenerateTitleOptions {
   firstMessage: UIMessage
@@ -12,7 +12,8 @@ interface GenerateTitleOptions {
 
 export async function generateTitle({ firstMessage, chatId, requestId }: GenerateTitleOptions): Promise<string | null> {
   try {
-    const model = createRuntimeModelWrapper(useAI().wrap)(ROUTER_MODEL) as LanguageModel
+    // Request context wrapper: the member's own key in the open edition.
+    const model = resolveModelWrapper()(ROUTER_MODEL) as LanguageModel
     const { text: title } = await generateText({
       model,
       system: `Generate a short chat title (max 30 chars) from the user's message.

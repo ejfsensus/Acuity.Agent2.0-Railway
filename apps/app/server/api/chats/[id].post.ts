@@ -17,6 +17,8 @@ import { checkRateLimit, incrementRateLimit, isRateLimited, isServiceAccount } f
 import { buildSourcesChunk, labelCitedSources, sourcesFromToolResults, type ToolResultLike } from '../../utils/chat/collect-sources'
 import { libraryAttributions } from '../../utils/attribution'
 import { appKvGet, appKvSet } from '../../utils/app-kv'
+import { assertByokReady, prepareByok } from '../../utils/byok'
+import { describeOpenRouterError, invalidateByok } from '../../utils/byok-core'
 
 defineRouteMeta({
   openAPI: {
@@ -77,6 +79,12 @@ export default defineEventHandler(async (event) => {
       const onBehalfOf = getHeader(event, 'x-acuity-on-behalf-of')?.slice(0, 120)
       requestLog.set({ serviceAccount: true, ...(onBehalfOf && { onBehalfOf }) })
     }
+
+    // Open edition: answers run on the member's own OpenRouter key (admin-mode
+    // operator chats stay on Acuity's provider). Checked before anything is stored.
+    const byok = await prepareByok(event, user, { operator: isAdminChat })
+    requestLog.set({ byok: byok.required ? (byok.operator ? 'operator' : byok.openrouter ? 'member-key' : 'missing') : 'off' })
+    assertByokReady(byok)
 
     let rateLimitInfo: { allowed: boolean, remaining: number, limit: number } | undefined
     if (isRateLimited(user)) {
@@ -178,6 +186,15 @@ export default defineEventHandler(async (event) => {
     const onResponseError = (error: unknown) => {
       responseFailed = true
       requestLog.error(error instanceof Error ? error : new Error(String(error)))
+      if (byok.openrouter) {
+        const described = describeOpenRouterError(error)
+        if (described) {
+          // A rejected key may since have been replaced in the profile.
+          if (described.status === 401 && byok.identity) invalidateByok(byok.identity)
+          return described.message
+        }
+      }
+      if (error instanceof Error && (error as { code?: string }).code === 'BYOK_KEY_REQUIRED') return error.message
       return error instanceof Error && error.message === INVALID_RESPONSE_MESSAGE
         ? INVALID_RESPONSE_MESSAGE
         : 'The response could not be completed. Please try again.'

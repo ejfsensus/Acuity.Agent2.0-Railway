@@ -413,6 +413,8 @@ watch(() => chat.status, (newStatus, oldStatus) => {
           </template>
         </UChatMessages>
 
+        <ByokNotice class="mb-2" />
+
         <UChatPrompt
           v-model="input"
           :error="chat.error"
