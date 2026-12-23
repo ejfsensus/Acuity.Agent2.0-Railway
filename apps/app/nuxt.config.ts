@@ -161,7 +161,8 @@ export default defineNuxtConfig({
 
   routeRules: {
     '/': { isr: false, cache: false },
-    '/login': { isr: false, cache: false },
+    '/login': { isr: false, cache: false, headers: { 'X-Robots-Tag': 'noindex, nofollow' } },
+    '/auth/**': { isr: false, cache: false, headers: { 'X-Robots-Tag': 'noindex, nofollow' } },
     '/shared/**': { cache: { maxAge: 300 } },
     '/api/auth/**': { isr: false, cache: false },
     '/api/chats/**': { isr: false, cache: false },
