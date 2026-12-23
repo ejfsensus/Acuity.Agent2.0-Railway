@@ -16,6 +16,7 @@ useSeoMeta({
   ogImage,
   twitterImage: ogImage,
   twitterCard: 'summary_large_image',
+  robots: 'noindex, nofollow',
 })
 
 const route = useRoute()

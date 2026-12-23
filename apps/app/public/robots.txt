@@ -1,1 +1,7 @@
-
+# Acuity.Agent (auth-gated application). Login and API routes must not be indexed.
+User-agent: *
+Disallow: /login
+Disallow: /auth/
+Disallow: /api/
+Disallow: /settings
+Allow: /
